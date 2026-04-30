@@ -100,9 +100,9 @@ extern crate log;
 
 use std::fmt::{self, Debug, Formatter};
 
-#[cfg(any(feature = "use-rustls-no-provider", feature = "websocket"))]
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
-
 use std::time::Duration;
 
 mod client;
@@ -119,10 +119,7 @@ mod tls;
 mod websockets;
 
 #[cfg(feature = "websocket")]
-use std::{
-    future::{Future, IntoFuture},
-    pin::Pin,
-};
+use std::future::IntoFuture;
 
 #[cfg(feature = "websocket")]
 type RequestModifierFn = Arc<
@@ -391,6 +388,13 @@ impl From<TlsConnector> for TlsConfiguration {
     }
 }
 
+pub type AddrsIter = Box<dyn Iterator<Item = std::net::SocketAddr> + Send>;
+
+pub type ResolverFuture = Pin<Box<dyn Future<Output = std::io::Result<AddrsIter>> + Send>>;
+
+/// Custom resolver function type, mimics `tokio::net::lookup_host`
+pub type ResolverFn = Arc<dyn Fn(String) -> ResolverFuture + Send + Sync>;
+
 /// Provides a way to configure low level network connection configurations
 #[derive(Clone, Default)]
 pub struct NetworkOptions {
@@ -398,6 +402,7 @@ pub struct NetworkOptions {
     tcp_recv_buffer_size: Option<u32>,
     tcp_nodelay: bool,
     conn_timeout: u64,
+    resolver: Option<ResolverFn>,
     #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
     bind_device: Option<String>,
 }
@@ -409,6 +414,7 @@ impl NetworkOptions {
             tcp_recv_buffer_size: None,
             tcp_nodelay: false,
             conn_timeout: 5,
+            resolver: None,
             #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
             bind_device: None,
         }
@@ -435,6 +441,28 @@ impl NetworkOptions {
     /// get timeout in secs
     pub fn connection_timeout(&self) -> u64 {
         self.conn_timeout
+    }
+
+    /// Set a custom resolver for hostname resolution
+    pub fn set_resolver<F, Fut, I>(&mut self, resolver: F) -> &mut Self
+    where
+        F: Fn(String) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = std::io::Result<I>> + Send + 'static,
+        I: Iterator<Item = std::net::SocketAddr> + Send + 'static,
+    {
+        self.resolver = Some(Arc::new(move |host| {
+            let fut = resolver(host);
+            Box::pin(async move {
+                let iter = fut.await?;
+                Ok(Box::new(iter) as Box<dyn Iterator<Item = std::net::SocketAddr> + Send>)
+            })
+        }));
+        self
+    }
+
+    /// Returns the configured resolver, if any.
+    pub fn resolver(&self) -> Option<ResolverFn> {
+        self.resolver.clone()
     }
 
     /// bind connection to a specific network device by name

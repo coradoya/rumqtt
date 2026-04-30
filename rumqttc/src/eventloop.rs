@@ -322,7 +322,15 @@ pub(crate) async fn socket_connect(
     host: String,
     network_options: NetworkOptions,
 ) -> io::Result<TcpStream> {
-    let addrs = lookup_host(host).await?;
+    // Bypass system getaddrinfo when a custom resolver is configured. Lets
+    // callers do hickory + happy-eyeballs to avoid hanging on AAAA records
+    // when IPv6 is reachable in DNS but unroutable to the target.
+    let addrs: Box<dyn Iterator<Item = SocketAddr> + Send> =
+        if let Some(resolver) = network_options.resolver() {
+            resolver(host).await?
+        } else {
+            Box::new(lookup_host(host).await?)
+        };
     let mut last_err = None;
 
     for addr in addrs {
